@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SESSION=""
+GPU=""
+MODEL=""
+PORT="11434"
+BIND="0.0.0.0"
+IDENTITY="${HOME}/.ssh/id_ed25519"
+CURRENT_SESSION_FILE="/tmp/colab-llm-current-session"
+
+usage() {
+  cat <<'EOF'
+Usage: colab-llm <command> [options]
+
+Commands:
+  up       Provision Colab session, install/start Ollama, pull model, and start port forward
+  down     Close local SSH tunnel and stop the Colab session
+  ssh      Open an interactive shell into the Colab VM (reuses the active tunnel socket)
+  tunnel   (Re)start the local SSH port forward to an existing session
+  pull     Pull another Ollama model via the forwarded API (no extra SSH session needed)
+  status   Show Colab session, compute-unit rate, tunnel, and available models
+
+Options:
+  -m, --model MODEL    Ollama model tag (required for 'up')
+  -s, --session NAME   Colab session name (default: derived from --model)
+  -g, --gpu TYPE       GPU accelerator: T4, L4, G4, A100, H100 (default: CPU)
+  -p, --port PORT      Local port to expose Ollama on (default: 11434)
+  -b, --bind ADDR      Local bind address (default: 0.0.0.0; use 127.0.0.1 for local-only)
+  -i, --identity PATH  SSH private key (default: ~/.ssh/id_ed25519)
+  -h, --help           Show this help
+
+Examples:
+  colab-llm up --model qwen3.5:0.8b             # Lightest CPU VM + qwen3.5:0.8b
+  colab-llm up --gpu T4 --model qwen3.5:9b      # T4 GPU + qwen3.5:9b
+  colab-llm pull qwen3.5:4b                     # Pull another model on the running VM
+  colab-llm status
+  colab-llm down
+EOF
+}
+
+session_from_model() {
+  printf '%s' "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+get_lan_ip() {
+  ifconfig 2>/dev/null | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}'
+}
+
+pid_file() {
+  echo "/tmp/colab-llm-${SESSION}.pid"
+}
+
+sock_file() {
+  echo "/tmp/colab-llm-${SESSION}.sock"
+}
+
+stop_tunnel() {
+  local pf sf
+  pf="$(pid_file)"
+  sf="$(sock_file)"
+  if [ -S "$sf" ]; then
+    ssh -S "$sf" -O exit "root@colab-${SESSION}" >/dev/null 2>&1 || true
+    rm -f "$sf"
+  fi
+  if [ -f "$pf" ]; then
+    local pid
+    pid="$(cat "$pf")"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      echo "Stopped local SSH tunnel (PID $pid)."
+    fi
+    rm -f "$pf"
+  fi
+}
+
+start_tunnel() {
+  stop_tunnel
+  local pf sf
+  pf="$(pid_file)"
+  sf="$(sock_file)"
+  local colab_bin
+  colab_bin="$(command -v colab)"
+
+  echo "=== Starting multiplexed SSH tunnel (${BIND}:${PORT} -> Colab 127.0.0.1:11434) ==="
+  nohup ssh -N -M -S "$sf" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes \
+    -o "ProxyCommand=${colab_bin} ssh --proxy-mode --force -s ${SESSION}" \
+    -i "${IDENTITY}" \
+    -L "${BIND}:${PORT}:127.0.0.1:11434" \
+    "root@colab-${SESSION}" >/tmp/colab-llm-${SESSION}-tunnel.log 2>&1 </dev/null &
+  local pid=$!
+  echo "$pid" > "$pf"
+
+  for _ in $(seq 1 20); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "ERROR: SSH tunnel exited early. Log:" >&2
+      cat "/tmp/colab-llm-${SESSION}-tunnel.log" >&2
+      rm -f "$pf"
+      exit 1
+    fi
+    if curl -fsS "http://127.0.0.1:${PORT}/api/tags" >/dev/null 2>&1; then
+      local lan_ip
+      lan_ip="$(get_lan_ip || true)"
+      echo "Tunnel ready (PID $pid)."
+      echo "  Local URL:  http://127.0.0.1:${PORT}"
+      if [ -n "$lan_ip" ]; then
+        echo "  LAN URL:    http://${lan_ip}:${PORT}"
+        echo "  OpenAI API: http://${lan_ip}:${PORT}/v1"
+      fi
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "WARNING: Tunnel started (PID $pid) but /api/tags did not respond within 20s." >&2
+  return 1
+}
+
+CMD="${1:-}"
+if [ -z "$CMD" ] || [ "$CMD" = "-h" ] || [ "$CMD" = "--help" ]; then
+  usage
+  exit 0
+fi
+shift
+
+PULL_MODEL=""
+if [ "$CMD" = "pull" ] && [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+  PULL_MODEL="$1"
+  shift
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s|--session)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
+      SESSION="$2"; shift 2 ;;
+    --session=*) SESSION="${1#*=}"; shift ;;
+    -g|--gpu)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
+      GPU="$2"; shift 2 ;;
+    --gpu=*) GPU="${1#*=}"; shift ;;
+    -m|--model)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
+      MODEL="$2"; shift 2 ;;
+    --model=*) MODEL="${1#*=}"; shift ;;
+    -p|--port)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
+      PORT="$2"; shift 2 ;;
+    --port=*) PORT="${1#*=}"; shift ;;
+    -b|--bind)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
+      BIND="$2"; shift 2 ;;
+    --bind=*) BIND="${1#*=}"; shift ;;
+    -i|--identity)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 1; }
+      IDENTITY="$2"; shift 2 ;;
+    --identity=*) IDENTITY="${1#*=}"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [ -z "$SESSION" ] && [ -n "$MODEL" ]; then
+  SESSION="$(session_from_model "$MODEL")"
+fi
+
+resolve_session() {
+  if [ -n "$SESSION" ]; then
+    return 0
+  fi
+
+  local active=()
+  local pf sname
+  for pf in /tmp/colab-llm-*.pid; do
+    [ -f "$pf" ] || continue
+    if kill -0 "$(cat "$pf")" 2>/dev/null; then
+      sname="${pf#/tmp/colab-llm-}"
+      sname="${sname%.pid}"
+      active+=("$sname")
+    fi
+  done
+
+  if [ "${#active[@]}" -eq 1 ]; then
+    SESSION="${active[0]}"
+    return 0
+  elif [ "${#active[@]}" -gt 1 ]; then
+    echo "ERROR: Multiple active sessions found: ${active[*]}" >&2
+    echo "Specify which one with --session or --model." >&2
+    exit 1
+  fi
+
+  if [ -f "$CURRENT_SESSION_FILE" ]; then
+    local saved
+    saved="$(tr -d '[:space:]' < "$CURRENT_SESSION_FILE")"
+    if [ -n "$saved" ]; then
+      SESSION="$saved"
+      return 0
+    fi
+  fi
+
+  echo "ERROR: No active session found. Specify --session or --model (or run 'colab-llm status')." >&2
+  exit 1
+}
+
+case "$CMD" in
+  up)
+    if [ -z "$MODEL" ]; then
+      echo "ERROR: --model (-m) is required for 'up'." >&2
+      usage >&2
+      exit 1
+    fi
+    if [ -z "$SESSION" ]; then
+      echo "ERROR: Could not derive a valid session name from model '${MODEL}'." >&2
+      exit 1
+    fi
+    if colab status -s "$SESSION" >/dev/null 2>&1; then
+      echo "Reusing existing Colab session '${SESSION}'."
+    else
+      if [ -n "$GPU" ]; then
+        echo "Provisioning Colab session '${SESSION}' with GPU ${GPU}..."
+        colab new -s "$SESSION" --gpu "$GPU"
+      else
+        echo "Provisioning lightweight Colab CPU session '${SESSION}'..."
+        colab new -s "$SESSION"
+      fi
+    fi
+
+    printf '%s\n' "$SESSION" > "$CURRENT_SESSION_FILE"
+
+    # Stop any active tunnel first so we don't hit Colab's concurrent SSH connection limit
+    stop_tunnel
+
+    echo "Setting up Ollama and pulling '${MODEL}' on '${SESSION}'..."
+    colab ssh -s "$SESSION" -- bash -s "$MODEL" < "${SCRIPT_DIR}/remote_setup.sh"
+
+    start_tunnel
+    ;;
+
+  tunnel)
+    resolve_session
+    start_tunnel
+    ;;
+
+  ssh)
+    resolve_session
+    sf="$(sock_file)"
+    if [ -S "$sf" ]; then
+      exec ssh -S "$sf" "root@colab-${SESSION}"
+    else
+      exec colab ssh -s "$SESSION"
+    fi
+    ;;
+
+  pull)
+    TARGET="${PULL_MODEL:-$MODEL}"
+    if [ -z "$TARGET" ]; then
+      echo "ERROR: Specify a model to pull (e.g., colab-llm pull <model>)." >&2
+      exit 1
+    fi
+    echo "Pulling '${TARGET}' via http://127.0.0.1:${PORT}/api/pull..."
+    curl -fsS "http://127.0.0.1:${PORT}/api/pull" \
+      -H "Content-Type: application/json" \
+      -d "{\"name\":\"${TARGET}\"}"
+    echo ""
+    ;;
+
+  status)
+    echo "=== Colab Sessions ==="
+    colab sessions || true
+    echo ""
+    echo "=== Colab Usage ==="
+    colab usage || true
+    echo ""
+    echo "=== Local Tunnel ==="
+    if [ -n "$SESSION" ]; then
+      pf="$(pid_file)"
+      if [ -f "$pf" ] && kill -0 "$(cat "$pf")" 2>/dev/null; then
+        echo "Running (session: ${SESSION}, PID $(cat "$pf"))"
+      elif lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "Port ${PORT} is listening (managed externally)"
+      else
+        echo "Not running"
+      fi
+    else
+      found_tunnel=0
+      for pf in /tmp/colab-llm-*.pid; do
+        [ -f "$pf" ] || continue
+        if kill -0 "$(cat "$pf")" 2>/dev/null; then
+          sname="${pf#/tmp/colab-llm-}"
+          sname="${sname%.pid}"
+          echo "Running (session: ${sname}, PID $(cat "$pf"))"
+          found_tunnel=1
+        fi
+      done
+      if [ "$found_tunnel" -eq 0 ]; then
+        if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+          echo "Port ${PORT} is listening (managed externally)"
+        else
+          echo "Not running"
+        fi
+      fi
+    fi
+    echo ""
+    echo "=== Ollama Models (http://127.0.0.1:${PORT}) ==="
+    curl -fsS "http://127.0.0.1:${PORT}/api/tags" 2>/dev/null || echo "Unreachable"
+    echo ""
+    ;;
+
+  down)
+    resolve_session
+    stop_tunnel
+    echo "Stopping Colab session '${SESSION}'..."
+    colab stop -s "$SESSION"
+    if [ -f "$CURRENT_SESSION_FILE" ] && [ "$(tr -d '[:space:]' < "$CURRENT_SESSION_FILE")" = "$SESSION" ]; then
+      rm -f "$CURRENT_SESSION_FILE"
+    fi
+    ;;
+
+  *)
+    echo "Unknown command: $CMD" >&2
+    usage
+    exit 1
+    ;;
+esac
