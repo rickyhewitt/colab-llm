@@ -1,5 +1,5 @@
 # colab-llm
-Automated Google colab environments, w/ Ollama for testing open weight LLM models.
+Personal dev scripts for automating Google colab environments, including Ollama for testing open weight LLM models.
 
 ## Usage
 
