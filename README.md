@@ -1,5 +1,10 @@
 # colab-llm
-Personal dev scripts for automating Google colab environments, including Ollama for testing open weight LLM models.
+Personal dev scripts for automating Google colab environments.
+
+This script allows you to automatically bring up a google colab environment with a single command,
+which will automatically install Ollama and pull the requested model.
+
+An ollama endpoint is made available on localhost that you can then connect tools to, or alternatively you can SSH into the instance and engage with model via terminal.
 
 ## Usage
 
